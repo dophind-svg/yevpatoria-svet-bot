@@ -1,0 +1,1 @@
+# yevpatoria-svet-bot
