@@ -135,8 +135,18 @@ def lookup(query,data=None):
   return head+'\n'+'\n\n'.join(dict.fromkeys(lines))+warning+'\n\nГрафик может измениться.'
  if len(rows)>30:return head+'Слишком много совпадений. Уточните населённый пункт и номер дома.'
  return head+'\n'+'\n\n'.join(f"{r['area']} • {r['street']}\nГруппа {r['g']}: {data['schedule'][r['g']]}\n{r['houses'] or 'Номера не указаны'}" for r in rows)+'\n\nВведите улицу и номер дома для точного поиска.'
+def normalize_menu(t):
+ # Telegram clients may send different emoji or variation selectors.
+ label=re.sub(r'^[^\w/]+', '', t).strip()
+ label=' '.join(label.split()).casefold()
+ for row in MENU['keyboard']:
+  for button in row:
+   if label==re.sub(r'^[^\w/]+', '', button).strip().casefold():
+    return button
+ return t
+
 def handler(msg):
- chat=msg['chat']['id'];user=msg.get('from',{}).get('id');t=msg.get('text','').strip()
+ chat=msg['chat']['id'];user=msg.get('from',{}).get('id');t=normalize_menu(msg.get('text','').strip())
  if msg['chat'].get('type')!='private':return
  if ADMIN and str(user)==ADMIN:
   if get('awaiting') in ('1','2') and any(t in row for row in MENU['keyboard']):
