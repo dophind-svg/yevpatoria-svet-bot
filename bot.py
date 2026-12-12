@@ -18,8 +18,12 @@ DB.commit()
 def api(method, **params):
  req=urllib.request.Request(BASE+method,data=json.dumps(params).encode(),headers={'Content-Type':'application/json'})
  with urllib.request.urlopen(req,timeout=65) as r:return json.load(r)['result']
-def send(chat,text):
- for chunk in split(text):api('sendMessage',chat_id=chat,text=chunk,disable_web_page_preview=True)
+MENU={'keyboard':[['🔎 Найти адрес','🏠 Мой график'],['📌 Сохранить адрес','🔔 Уведомления'],['📅 Дата графика','📢 Наш Telegram']],'resize_keyboard':True,'is_persistent':True}
+def send(chat,text,menu=False):
+ chunks=list(split(text))
+ for i,chunk in enumerate(chunks):
+  opts={'reply_markup':MENU} if menu and i==len(chunks)-1 else {}
+  api('sendMessage',chat_id=chat,text=chunk,disable_web_page_preview=True,**opts)
 def split(text):
  chunk=''
  for line in text.splitlines():
@@ -135,6 +139,8 @@ def handler(msg):
  chat=msg['chat']['id'];user=msg.get('from',{}).get('id');t=msg.get('text','').strip()
  if msg['chat'].get('type')!='private':return
  if ADMIN and str(user)==ADMIN:
+  if get('awaiting') in ('1','2') and any(t in row for row in MENU['keyboard']):
+   send(chat,'Сначала завершите загрузку графика или отправьте /cancel.');return
   if t=='/admin':
    send(chat,'Администратор. Активный график: '+load()['date']+'\n/upload — загрузить текст или JSON\n/draft — повторить отчёт\n/cancel — отменить черновик\n/archive — история\n/export — текущий JSON\n/channel — текст для канала\n/restore ID — подготовить восстановление');return
   if t=='/upload':put('awaiting','1');send(chat,'Пришлите официальный график одним UTF-8 TXT-файлом, JSON-файлом либо несколькими сообщениями после /begin.');return
@@ -165,11 +171,30 @@ def handler(msg):
   if get('awaiting')=='1' and t and not t.startswith('/'):
    stage(chat,t);put('awaiting','0');return
  if t=='/id':send(chat,'Ваш Telegram ID: '+str(user));return
- if t.startswith('/start') or t=='/help':send(chat,'Евпатория Онлайн | Свет\nВведите улицу и номер дома, например: Победы 33 или Кирова 10. Для уточнения: Уютное Крылова 15.\n\n/saved Победы 33 — получать изменения по адресу\n/stop — отключить уведомления\n\nКанал: https://t.me/yevpatoria_online')
- elif t=='/stop':DB.execute('DELETE FROM subs WHERE chat=?',(chat,));DB.commit();send(chat,'Уведомления отключены.')
- elif t=='/saved':send(chat,'Для подписки введите /saved Победы 33 (подставьте свой адрес).')
- elif t.startswith('/saved '):
-  q=t[7:].strip();r=lookup(q);DB.execute('INSERT OR REPLACE INTO subs VALUES (?,?,?)',(chat,q,r));DB.commit();send(chat,'Запрос сохранён. При публикации обновления редактором вы получите новый список.\n\n'+r)
+ if t.startswith('/start') or t=='/help':
+  put('ui:'+str(chat),'');send(chat,'⚡ Евпатория Онлайн | Свет\n\nУзнайте график отключения электричества в вашем доме.\n\nНапишите улицу и номер дома: Победы 33 или Кирова 10.\nДля уточнения: Уютное Крылова 15.\n\nИспользуйте меню ниже.\nhttps://t.me/yevpatoria_online',True)
+ elif t=='🔎 Найти адрес':
+  put('ui:'+str(chat),'');send(chat,'Напишите улицу и номер дома. Например: Победы 33.',True)
+ elif t in ('/saved','/my','🏠 Мой график'):
+  put('ui:'+str(chat),'');row=DB.execute('SELECT query FROM subs WHERE chat=?',(chat,)).fetchone()
+  send(chat,'📌 Сохранённый адрес: '+row[0]+'\n\n'+lookup(row[0]) if row else 'Адрес пока не сохранён. Нажмите «📌 Сохранить адрес» или введите /saved Победы 33.',True)
+ elif t=='📌 Сохранить адрес':
+  put('ui:'+str(chat),'save');send(chat,'Введите улицу и номер дома для подписки. Например: Кирова 10. Для отмены нажмите «🔎 Найти адрес».',True)
+ elif t=='🔔 Уведомления':
+  put('ui:'+str(chat),'');row=DB.execute('SELECT query FROM subs WHERE chat=?',(chat,)).fetchone()
+  send(chat,('🔔 Уведомления включены для: '+row[0]+'\nЧтобы отключить, отправьте /stop.' if row else '🔕 Уведомления выключены. Нажмите «📌 Сохранить адрес», чтобы подписаться.'),True)
+ elif t=='📅 Дата графика':
+  put('ui:'+str(chat),'');send(chat,'📅 Активный график: '+load()['date']+'\nЕсли эта дата прошла, ожидайте нового графика.',True)
+ elif t=='📢 Наш Telegram':
+  put('ui:'+str(chat),'');send(chat,'Новости и актуальные графики: https://t.me/yevpatoria_online',True)
+ elif t=='/stop':
+  put('ui:'+str(chat),'');DB.execute('DELETE FROM subs WHERE chat=?',(chat,));DB.commit();send(chat,'Уведомления отключены. Сохранённый адрес удалён.',True)
+ elif t.startswith('/saved ') or (get('ui:'+str(chat))=='save' and t and not t.startswith('/')):
+  q=t[7:].strip() if t.startswith('/saved ') else t
+  r=lookup(q);street,house,area=query_parts(q)
+  if not house or '📍' not in r:
+   send(chat,'Не удалось подтвердить номер дома. Уточните адрес.\n\n'+r,True);return
+  DB.execute('INSERT OR REPLACE INTO subs VALUES (?,?,?)',(chat,q,r));DB.commit();put('ui:'+str(chat),'');send(chat,'📌 Адрес сохранён. При изменении графика вы получите уведомление.\n\n'+r,True)
  elif t=='/notify':
   if not ADMIN or str(user)!=ADMIN:return
   count=0
@@ -179,7 +204,7 @@ def handler(msg):
     try:send(c,'Обновление графика:\n'+r);DB.execute('UPDATE subs SET last=? WHERE chat=?',(r,c));DB.commit();count+=1;time.sleep(.1)
     except Exception as e:print('Notification failed:',type(e).__name__,flush=True)
   send(chat,f'Обновления отправлены: {count}.')
- elif t and not t.startswith('/'):send(chat,lookup(t))
+ elif t and not t.startswith('/'):send(chat,lookup(t),True)
 if __name__=='__main__':
  offset=0
  while True:
