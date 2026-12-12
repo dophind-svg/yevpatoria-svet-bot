@@ -49,8 +49,7 @@ def stage(chat,raw):
   document(chat,'comparison.txt',report);document(chat,'preview.txt',render(d));document(chat,'source.txt',d['source']);send(chat,f"Черновик {key}: {d['date']}, строк {len(d['rows'])}, предупреждений {len(d.get('warnings',[]))}. Сверьте preview.txt с исходником полностью. Если нашли ошибку — загрузите исправленный JSON или исходник заново. Для подтверждения /approve {key}. /cancel — отменить. Автоматического размещения в канале нет.")
  except Exception as e:send(chat,'Импорт отклонён: '+str(e)[:500])
 def signature(d,q):
- parts=q.split('|');street=norm(parts[0]);area=norm(parts[1]) if len(parts)>1 else ''
- return sorted((norm(r['area']),norm(r['street']),r['houses'],d['schedule'][r['g']]) for r in d['rows'] if street in norm(r['street']) and (not area or area in norm(r['area'])))
+ return lookup(q,d)
 def notify_changes(old,new):
  count=0;failed=0
  for c,q,last in DB.execute('SELECT chat,query,last FROM subs').fetchall():
@@ -60,14 +59,72 @@ def notify_changes(old,new):
   DB.execute('UPDATE subs SET last=? WHERE chat=?',(lookup(q),c));DB.commit()
  return count,failed
 
-def lookup(query):
- data=load(); parts=query.split('|'); street=norm(parts[0]);area=norm(parts[1]) if len(parts)>1 else ''
- if len(street)<2:return 'Укажите название улицы (от двух букв).'
- rows=[r for r in data['rows'] if street in norm(r['street']) and (not area or area in norm(r['area']))]
+def street_key(s):
+ s=norm(s).replace('дм.','дм').replace('дмитрия','дм')
+ return re.sub(r'^(?:улица|ул\.?|проспект|пр-т|пр\.?|переулок|пер\.?|проезд|п-д|пр-д|тупик|туп\.?|площадь|пл\.?)\s+', '', s).strip()
+def house_key(s):
+ return re.sub(r'(?<=\d)/(?=[а-я]$)', '', norm(s).replace(' ',''))
+HOUSE=r'\d+(?:/?[а-я])?(?:/\d+[а-я]?|/[а-я]|/кор\s*\d+)*'
+def query_parts(q):
+ parts=q.split('|',1); q=norm(parts[0]); area=norm(parts[1]) if len(parts)>1 else ''
+ for place in ('евпатория','заозерное','уютное'):
+  if q.startswith(place+' '):area=place;q=q[len(place):].strip();break
+  if q.endswith(' '+place):area=place;q=q[:-len(place)].strip();break
+ m=re.search(r'\s+(?:д\.?\s*|дом\s+)?('+HOUSE+r')$',q)
+ if m:return q[:m.start()].strip(' ,'),house_key(m[1]),area
+ return q,'',area
+def street_match(q,s):
+ q=street_key(q); s=street_key(s)
+ names=[s,re.sub(r'\s*\([^)]*\)','',s).strip()]+re.findall(r'\(([^)]*)\)',s)
+ return q in names
+
+def house_match(h,raw):
+ # 2 = exact or plain numeric range; 1 = possible, requires verification; 0 = absent.
+ if not raw:return 1
+ raw=norm(raw).replace('–','-').replace('—','-')
+ # Exclusions may apply to an entire row; never ignore them.
+ exclusions=re.findall(r'кроме\s*(?:д\.?\s*)?([^)]*)',raw)
+ for ex in exclusions:
+  if any(h==house_key(x) for x in re.findall(HOUSE,ex)):return 0
+ raw=re.sub(r'кроме\s*(?:д\.?\s*)?[^)]*(?=\)|$)','',raw)
+ # split commas outside parentheses
+ tokens=re.split(r',\s*(?![^()]*\))',raw)
+ best=0
+ for t in tokens:
+  note=' '.join(re.findall(r'\(([^)]*)\)',t)); v=re.sub(r'\([^)]*\)','',t).strip(); v=re.sub(r'^д\.?\s*','',v)
+  if house_key(v)==h:best=max(best,1 if 'кад' in note else 2);continue
+  m=re.fullmatch(r'('+HOUSE+r')\s*-\s*('+HOUSE+r')',v)
+  if not m:continue
+  lo,hi=map(house_key,m.groups())
+  if h in (lo,hi):best=max(best,2);continue
+  n=int(re.match(r'\d+',h)[0]); l=int(re.match(r'\d+',lo)[0]); u=int(re.match(r'\d+',hi)[0]);
+  if not l<=n<=u:continue
+  if 'нечет' in note and n%2==0:continue
+  if 'чет' in note and 'нечет' not in note and n%2:continue
+  best=max(best,2 if h.isdigit() and lo.isdigit() and hi.isdigit() and not ('частн' in note) else 1)
+ return best
+
+def lookup(query,data=None):
+ data=data or load(); street,house,area=query_parts(query)
+ if len(street)<2:return 'Укажите улицу и номер дома, например: Победы 33.'
+ rows=[r for r in data['rows'] if street_match(street,r['street']) and (not area or area in norm(r['area']))]
+ # If a numbered street name was mistaken for a house, fall back to exact street.
+ if not rows and house:
+  street,house=norm(query.split('|')[0]),''
+  rows=[r for r in data['rows'] if street_match(street,r['street']) and (not area or area in norm(r['area']))]
  head='⚡ '+data['date']+'\n'+query+'\n'
- if not rows:return head+'Адрес не найден в списке. Это не означает, что отключений нет.'
- if len(rows)>30:return head+'Слишком много совпадений. Уточните запрос: улица | населённый пункт.'
- return head+'\n'+'\n\n'.join(f"{r['area']} • {r['street']}\nГруппа {r['g']}: {data['schedule'][r['g']]}\n{r['houses'] or 'Номера не указаны'}" for r in rows)+'\n\nСверьте номер дома, исключения и чётность. При нескольких группах или пересечении номеров уточните у поставщика.'
+ if not rows:return head+'Адрес не найден. Это не означает, что отключений нет. Проверьте название улицы.'
+ if house:
+  matches=[(r,house_match(house,r['houses'])) for r in rows];matches=[(r,k) for r,k in matches if k]
+  if not matches:return head+'Номер дома не найден. Это не означает, что отключений нет. Проверьте исходный список:\n'+ '\n'.join(f"{r['area']} • {r['street']}: {r['houses']}" for r in rows)
+  groups={(r['area'],r['street'],r['g']) for r,k in matches}
+  lines=[]
+  for r,k in matches:
+   lines.append(f"📍 {r['area']}, {r['street']}, д. {house.upper()}\nГруппа {r['g']}\n"+data['schedule'][r['g']].replace(' · ','\n')+(f"\n⚠️ Возможное совпадение. Сверьте запись: {r['houses']}" if k==1 else ''))
+  warning='\n\n⚠️ Найдено несколько вариантов. Уточните населённый пункт/тип улицы или расписание у поставщика.' if len(groups)>1 else ''
+  return head+'\n'+'\n\n'.join(dict.fromkeys(lines))+warning+'\n\nГрафик может измениться.'
+ if len(rows)>30:return head+'Слишком много совпадений. Уточните населённый пункт и номер дома.'
+ return head+'\n'+'\n\n'.join(f"{r['area']} • {r['street']}\nГруппа {r['g']}: {data['schedule'][r['g']]}\n{r['houses'] or 'Номера не указаны'}" for r in rows)+'\n\nВведите улицу и номер дома для точного поиска.'
 def handler(msg):
  chat=msg['chat']['id'];user=msg.get('from',{}).get('id');t=msg.get('text','').strip()
  if msg['chat'].get('type')!='private':return
@@ -102,8 +159,9 @@ def handler(msg):
   if get('awaiting')=='1' and t and not t.startswith('/'):
    stage(chat,t);put('awaiting','0');return
  if t=='/id':send(chat,'Ваш Telegram ID: '+str(user));return
- if t.startswith('/start') or t=='/help':send(chat,'Евпатория Онлайн | Свет\nВведите улицу или «улица | населённый пункт», например: Кирова | Евпатория. Бот покажет все группы и номера домов.\n\n/saved Кирова | Евпатория — получать изменения по этой улице\n/stop — отключить уведомления\n\nКанал: https://t.me/yevpatoria_online')
+ if t.startswith('/start') or t=='/help':send(chat,'Евпатория Онлайн | Свет\nВведите улицу и номер дома, например: Победы 33 или Кирова 10. Для уточнения: Уютное Крылова 15.\n\n/saved Победы 33 — получать изменения по адресу\n/stop — отключить уведомления\n\nКанал: https://t.me/yevpatoria_online')
  elif t=='/stop':DB.execute('DELETE FROM subs WHERE chat=?',(chat,));DB.commit();send(chat,'Уведомления отключены.')
+ elif t=='/saved':send(chat,'Для подписки введите /saved Победы 33 (подставьте свой адрес).')
  elif t.startswith('/saved '):
   q=t[7:].strip();r=lookup(q);DB.execute('INSERT OR REPLACE INTO subs VALUES (?,?,?)',(chat,q,r));DB.commit();send(chat,'Запрос сохранён. При публикации обновления редактором вы получите новый список.\n\n'+r)
  elif t=='/notify':
