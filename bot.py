@@ -5,7 +5,13 @@ import io, uuid
 from updates import validate, parse_raw, compare, render, datekey, keys
 P=Path(__file__).parent
 TOKEN=os.environ['BOT_TOKEN']; ADMIN=os.environ.get('ADMIN_ID',''); BASE='https://api.telegram.org/bot'+TOKEN+'/'
-DB=sqlite3.connect(P/'subscriptions.sqlite3'); DB.execute('CREATE TABLE IF NOT EXISTS subs(chat INTEGER PRIMARY KEY, query TEXT, last TEXT)'); DB.commit()
+# Railway mounts its persistent volume at /data. Keep the bundled seed data.json
+# next to the program; store active versions, drafts and subscriptions on the volume.
+STORE=Path(os.environ.get('RAILWAY_VOLUME_MOUNT_PATH') or ('/data' if os.environ.get('RAILWAY_ENVIRONMENT_ID') else str(P)))
+if not STORE.is_dir():
+ raise RuntimeError('Persistent storage directory is unavailable: '+str(STORE))
+print('SQLite storage: '+str(STORE/'subscriptions.sqlite3'),flush=True)
+DB=sqlite3.connect(STORE/'subscriptions.sqlite3'); DB.execute('CREATE TABLE IF NOT EXISTS subs(chat INTEGER PRIMARY KEY, query TEXT, last TEXT)'); DB.commit()
 DB.execute("CREATE TABLE IF NOT EXISTS versions (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, payload TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP)")
 DB.execute("CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT)")
 DB.commit()
